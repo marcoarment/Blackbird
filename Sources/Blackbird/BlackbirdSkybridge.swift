@@ -168,6 +168,13 @@ internal struct SkybridgeMetadata: Codable, Sendable {
     /// asset on the next upload.
     var pendingAssetColumns: [String]? = nil
 
+    /// Synced columns (asset columns too) whose local values say nothing about the server's:
+    /// schema resolution added them to a table that already had this row, most often because an
+    /// older build that didn't know them dropped them, and gave the row their defaults. They
+    /// aren't sent (the server keeps what it has) and are filled from the server's record, which
+    /// is fetched again for them, as soon as it comes.
+    var unknownColumns: [String]? = nil
+
     init() { }
 
     init(ckRecordData: Data? = nil, syncLastModifiedDate: Date? = nil) {
@@ -176,7 +183,7 @@ internal struct SkybridgeMetadata: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ckRecordData, systemFields, packedSystemFields, syncedFingerprint, assetDigests, syncedLastModifiedDate, syncLastModifiedDate, pendingAssetColumns
+        case ckRecordData, systemFields, packedSystemFields, syncedFingerprint, assetDigests, syncedLastModifiedDate, syncLastModifiedDate, pendingAssetColumns, unknownColumns
     }
 
     init(from decoder: any Decoder) throws {
@@ -194,6 +201,7 @@ internal struct SkybridgeMetadata: Codable, Sendable {
         syncedLastModifiedDate = try c.decodeIfPresent(Date.self, forKey: .syncedLastModifiedDate)
         syncLastModifiedDate = try c.decodeIfPresent(Date.self, forKey: .syncLastModifiedDate)
         pendingAssetColumns = try c.decodeIfPresent([String].self, forKey: .pendingAssetColumns)
+        unknownColumns = try c.decodeIfPresent([String].self, forKey: .unknownColumns)
     }
 
     /// Whether the row has ever been confirmed with the server, in any format.
@@ -205,7 +213,7 @@ internal struct SkybridgeMetadata: Codable, Sendable {
     var isEmpty: Bool {
         ckRecordData == nil && systemFields == nil && packedSystemFields == nil && syncedFingerprint == nil
             && (assetDigests?.isEmpty ?? true) && syncedLastModifiedDate == nil && syncLastModifiedDate == nil
-            && (pendingAssetColumns?.isEmpty ?? true)
+            && (pendingAssetColumns?.isEmpty ?? true) && (unknownColumns?.isEmpty ?? true)
     }
 
     static func decode(_ data: Data?) -> SkybridgeMetadata {
@@ -242,6 +250,8 @@ internal struct SkybridgeMetadata: Codable, Sendable {
         syncedFingerprint = nil
         assetDigests = nil
         syncedLastModifiedDate = nil
+        // With no server record to build on, there's nothing to fill them from: what's here stands.
+        unknownColumns = nil
     }
 }
 
@@ -802,6 +812,9 @@ public actor BlackbirdSkybridge {
             for type in self.syncedTypes { try Self.installTriggers(type, in: core) }
         }
 
+        // Before anything can upload: columns the schemas just gained hold nothing the server should get.
+        await noteAddedColumns()
+
         for zone in (try? await BlackbirdSkybridgeZone.read(from: database, matching: .all)) ?? [] { zones[zone.key] = zone }
         await forgetOldRemovedZones()
         await startOverIfEnvironmentChanged()
@@ -944,6 +957,7 @@ public actor BlackbirdSkybridge {
             Self.logger.info("☁️ Skybridge metadata upgraded to the current format")
         }
 
+        await refetchRecordsWithUnknownColumns()
         await refetchRecordsWithPendingAssets()
 
         if (info.lastFullReconcile ?? .distantPast) < Date(timeIntervalSinceNow: -Self.fullReconcileInterval) {
@@ -1904,7 +1918,10 @@ public actor BlackbirdSkybridge {
                                 continue
                             }
                         }
-                        let existing = try Self.rawRow(T.self, primaryKey: server.primaryKey, in: core)
+                        var existing = try Self.rawRow(T.self, primaryKey: server.primaryKey, in: core)
+                        if let row = existing, T.skybridgeZoneKey(of: row) == server.zoneKey {
+                            existing = try Self.fillUnknownColumns(of: row, from: server, for: T.self, in: core)
+                        }
 
                         if existing == nil, !forceServer {
                             // Deleted here and not yet reconciled: the marker says so, and the
@@ -2008,6 +2025,34 @@ public actor BlackbirdSkybridge {
         let queued = (try? await BlackbirdSkybridgeQueuedChange.read(from: database, sqlWhere: "isDeletion = 1 AND recordName IN (\(placeholders))", arguments: names)) ?? []
         pending.formUnion(queued.map(\.recordName))
         return pending
+    }
+
+    /// Fills a row's unknown columns (see ``SkybridgeMetadata/unknownColumns``) from the server's
+    /// record and forgets them, returning the row as it now is. A row that had no local edits
+    /// apart from those columns still has none: what the server holds for them wasn't edited here.
+    private static func fillUnknownColumns<T: BlackbirdSkybridgeSyncable>(of row: Blackbird.Row, from server: ServerRecord, for type: T.Type, in core: isolated Blackbird.Database.Core) throws -> Blackbird.Row {
+        var metadata = metadata(of: row)
+        guard let unknown = metadata.unknownColumns, !unknown.isEmpty else { return row }
+        let wasClean = metadata.syncedFingerprint.map { localFingerprint(of: row, for: T.self, metadata: metadata) == $0 } ?? false
+        var filled = row
+        var columns: [(name: String, value: Blackbird.Value)] = []
+        var pendingAssets = Set(metadata.pendingAssetColumns ?? [])
+        for name in unknown {
+            // A column no longer synced has no server value to take.
+            guard let value = server.values.first(where: { $0.name == name })?.value else { continue }
+            filled[name] = value
+            columns.append((name, value))
+            if server.pendingAssetColumns.contains(name) { pendingAssets.insert(name) }
+        }
+        metadata.unknownColumns = nil
+        metadata.pendingAssetColumns = pendingAssets.isEmpty ? nil : pendingAssets.sorted()
+        if wasClean { metadata.syncedFingerprint = localFingerprint(of: filled, for: T.self, metadata: metadata) }
+        let metadataValue = value(of: metadata)
+        filled[skybridgeMetadataColumnName] = metadataValue
+        columns.append((skybridgeMetadataColumnName, metadataValue))
+        try update(T.self, primaryKey: server.primaryKey, columns: columns, in: core)
+        logger.info("☁️ Skybridge filled \(unknown.sorted().joined(separator: ", "), privacy: .public) of \(server.recordName, privacy: .public) from the server")
+        return filled
     }
 
     /// Writes a merge's result over the server record as its base. Where the result differs
@@ -2136,6 +2181,125 @@ public actor BlackbirdSkybridge {
             changes.append(.saveRecord(CKRecord.ID(recordName: deletion.recordName, zoneID: zoneID)))
         }
         await enqueue(changes)
+    }
+
+    // MARK: - Unknown columns
+    //
+    // A column schema resolution adds to a table that already has rows gives them its default,
+    // which says nothing about what the server holds: when an older build that didn't know the
+    // column dropped it, the server still has every row's real value. Uploaded, the defaults
+    // would overwrite those values everywhere, and fetching never brings them back, since the
+    // server's records haven't changed. So such columns are marked unknown in the rows that
+    // have server records, left out of uploads, and filled from the records, fetched again.
+
+    /// Marks the columns that schema resolution added to synced tables as unknown in their rows.
+    private func noteAddedColumns() async {
+        guard let database, let added = try? await Blackbird.AddedColumns.all(in: database) else { return }
+        for (tableName, columns) in added {
+            if let model = models[tableName], !(await markUnknownColumns(model, added: columns)) { continue }
+            try? await Blackbird.AddedColumns.forget(table: tableName, columns: columns, in: database)
+        }
+    }
+
+    /// - Returns: Whether the rows were all marked.
+    private func markUnknownColumns<T: BlackbirdSkybridgeSyncable>(_ type: T.Type, added: Set<String>) async -> Bool {
+        guard let database else { return false }
+        let synced = added.intersection(T.skybridgeSyncedColumnNames() + T.skybridgeAssetColumnNames())
+        guard !synced.isEmpty else { return true }
+        var lastRowID: Int64 = 0
+        var markedCount = 0
+        while true {
+            let rows: [Blackbird.ModelRow<T>]
+            do {
+                rows = try await T.query(in: database, "SELECT rowid AS __rowid, `\(Self.primaryKeyName(T.self))` AS __pk, `\(skybridgeMetadataColumnName)` AS __meta FROM `\(T.tableName)` WHERE rowid > ? AND `\(skybridgeMetadataColumnName)` IS NOT NULL ORDER BY rowid LIMIT \(Self.batchSize)", lastRowID)
+            } catch { return false }
+            guard !rows.isEmpty else { break }
+            var marked: [(key: Blackbird.Value, metadata: SkybridgeMetadata)] = []
+            for row in rows {
+                guard let rowID = row["__rowid"]?.int64Value, let key = row["__pk"] else { continue }
+                lastRowID = max(lastRowID, rowID)
+                guard case .data(let data) = row["__meta"] ?? .null else { continue }
+                var metadata = SkybridgeMetadata.decode(data)
+                guard metadata.hasServerBase else { continue }
+                metadata.unknownColumns = Set(metadata.unknownColumns ?? []).union(synced).sorted()
+                marked.append((key, metadata))
+            }
+            let batch = marked
+            do {
+                try await database.transaction { core in
+                    try Self.suppressingTriggers(core) {
+                        for (key, metadata) in batch { try Self.writeMetadata(metadata, for: T.self, primaryKey: key, in: core) }
+                    }
+                }
+            } catch { return false }
+            markedCount += batch.count
+            await Task.yield()
+        }
+        Self.logger.info("☁️ Skybridge marked \(synced.sorted().joined(separator: ", "), privacy: .public) unknown in \(markedCount) \(T.tableName, privacy: .public) rows")
+        return true
+    }
+
+    /// Fetches the records of rows with unknown columns again, in batches, and applies them.
+    private func refetchRecordsWithUnknownColumns() async {
+        for model in models.values {
+            await refetchRecordsWithUnknownColumns(model)
+        }
+    }
+
+    private func refetchRecordsWithUnknownColumns<T: BlackbirdSkybridgeSyncable>(_ type: T.Type) async {
+        guard let database else { return }
+        let zoneColumn = T.skybridgeZoneColumnName()
+        var lastRowID: Int64 = 0
+        while true {
+            let zoneSelect = zoneColumn.map { ", `\($0)` AS __zone" } ?? ""
+            let rows = (try? await T.query(in: database, "SELECT rowid AS __rowid, `\(Self.primaryKeyName(T.self))` AS __pk, `\(skybridgeMetadataColumnName)` AS __meta\(zoneSelect) FROM `\(T.tableName)` WHERE rowid > ? AND `\(skybridgeMetadataColumnName)` IS NOT NULL ORDER BY rowid LIMIT \(Self.batchSize)", lastRowID)) ?? []
+            guard !rows.isEmpty else { return }
+            var recordIDsByZone: [CKRecordZone.ID: [CKRecord.ID]] = [:]
+            for row in rows {
+                guard let rowID = row["__rowid"]?.int64Value else { continue }
+                lastRowID = max(lastRowID, rowID)
+                guard case .data(let data) = row["__meta"] ?? .null,
+                      let unknown = SkybridgeMetadata.decode(data).unknownColumns, !unknown.isEmpty,
+                      let keyString = row["__pk"]?.stringValue else { continue }
+                let zoneKey = zoneColumn == nil ? nil : T.skybridgeZoneKey(for: row["__zone"] ?? .null)
+                guard let zoneID = await zoneIDForUpload(key: zoneKey) else { continue }
+                recordIDsByZone[zoneID, default: []].append(CKRecord.ID(recordName: recordName(tableName: T.tableName, primaryKeyString: keyString), zoneID: zoneID))
+            }
+            for (zoneID, recordIDs) in recordIDsByZone {
+                for chunk in recordIDs.chunked(into: 200) {
+                    guard let results = try? await cloudDatabase(for: zoneID).records(for: chunk) else { continue }
+                    var found: [(record: CKRecord, primaryKey: Blackbird.Value)] = []
+                    var missing: [Blackbird.Value] = []
+                    for (recordID, result) in results {
+                        guard let primaryKey = modelAndPrimaryKey(for: recordID)?.primaryKey else { continue }
+                        switch result {
+                            case .success(let record): found.append((record, primaryKey))
+                            case .failure(let error as CKError) where error.code == .unknownItem: missing.append(primaryKey)
+                            case .failure: break // Tried again at the next start.
+                        }
+                    }
+                    if !found.isEmpty { await applyFetchedRecords(T.self, records: found.map(\.record), primaryKeys: found.map(\.primaryKey)) }
+                    // No record on the server: nothing to fill them from, so what's here stands.
+                    if !missing.isEmpty { await forgetUnknownColumns(T.self, primaryKeys: missing) }
+                }
+            }
+            await Task.yield()
+        }
+    }
+
+    private func forgetUnknownColumns<T: BlackbirdSkybridgeSyncable>(_ type: T.Type, primaryKeys: [Blackbird.Value]) async {
+        guard let database else { return }
+        try? await database.transaction { core in
+            try Self.suppressingTriggers(core) {
+                for key in primaryKeys {
+                    guard let row = try Self.rawRow(T.self, primaryKey: key, in: core) else { continue }
+                    var metadata = Self.metadata(of: row)
+                    guard metadata.unknownColumns != nil else { continue }
+                    metadata.unknownColumns = nil
+                    try Self.writeMetadata(metadata, for: T.self, primaryKey: key, in: core)
+                }
+            }
+        }
     }
 
     // MARK: - Pending-asset refetch
@@ -2548,11 +2712,13 @@ public actor BlackbirdSkybridge {
         let archived = metadata.systemFieldsArchive(recordType: T.tableName).flatMap { decodeSystemFields($0) }
         // A base from another zone (a record moved between zone layouts) can't be built on.
         let record = archived.flatMap { $0.recordID.zoneID == recordID.zoneID ? $0 : nil } ?? CKRecord(recordType: T.tableName, recordID: recordID)
-        for name in T.skybridgeSyncedColumnNames() {
+        // Unknown columns are left as the server has them: fields not set aren't sent.
+        let unknownColumns = Set(metadata.unknownColumns ?? [])
+        for name in T.skybridgeSyncedColumnNames() where !unknownColumns.contains(name) {
             setValue(row[name] ?? .null, on: record, forKey: name)
         }
         let pendingColumns = Set(metadata.pendingAssetColumns ?? [])
-        for name in T.skybridgeAssetColumnNames() {
+        for name in T.skybridgeAssetColumnNames() where !unknownColumns.contains(name) {
             if case .data(let data) = row[name] ?? .null {
                 // Rewritten from the column only when the bytes actually
                 // changed: setting the field marks it changed, and an

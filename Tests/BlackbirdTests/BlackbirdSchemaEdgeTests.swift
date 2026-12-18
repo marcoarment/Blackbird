@@ -552,6 +552,35 @@ final class BlackbirdSchemaEdgeTests: XCTestCase, @unchecked Sendable {
 
     // MARK: Migrations
 
+    // Columns added to a table with rows are noted, including a column dropped by an older
+    // model and added back; columns of a new or empty table aren't.
+    func testMigrationNotesAddedColumns() async throws {
+        var db = try Blackbird.Database(path: sqliteFilename)
+        _ = try await EdgeSchemaAddOptA.resolveSchema(in: db)
+        await db.close()
+        db = try Blackbird.Database(path: sqliteFilename)
+        _ = try await EdgeSchemaAddOptB.resolveSchema(in: db) // empty: nothing to note
+        var added = try await Blackbird.AddedColumns.all(in: db)
+        XCTAssertEqual(added, [:])
+        try await EdgeSchemaAddOptB(id: 1, name: "one", note: "kept", num: 5).write(to: db)
+        await db.close()
+
+        // An older model drops the columns it doesn't know...
+        db = try Blackbird.Database(path: sqliteFilename)
+        _ = try await EdgeSchemaAddOptA.resolveSchema(in: db)
+        await db.close()
+
+        // ...and the newer one adds them back, with their values gone.
+        db = try Blackbird.Database(path: sqliteFilename)
+        _ = try await EdgeSchemaAddOptB.resolveSchema(in: db)
+        added = try await Blackbird.AddedColumns.all(in: db)
+        XCTAssertEqual(added, ["EdgeSchemaAddOpt": ["note", "num"]])
+        try await Blackbird.AddedColumns.forget(table: "EdgeSchemaAddOpt", columns: ["note"], in: db)
+        added = try await Blackbird.AddedColumns.all(in: db)
+        XCTAssertEqual(added, ["EdgeSchemaAddOpt": ["num"]])
+        await db.close()
+    }
+
     // Adding optional columns: existing rows read as nil.
     func testMigrationAddOptionalColumns() async throws {
         var db = try Blackbird.Database(path: sqliteFilename)
