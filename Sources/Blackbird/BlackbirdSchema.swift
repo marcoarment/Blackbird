@@ -383,10 +383,12 @@ extension Blackbird {
             // rebuilding drops the FTS triggers with the table, so the FTS index must be rebuilt too.
             let willRebuildTable = primaryKeysChanged || !Set(schemaInDB.columns.filter { columnNames.contains($0.name) }).subtracting(columns).isEmpty
 
+            let createdTable = resolution.contains(.createdTable)
             if needsSchemaChanges || needsFTSRebuild || needsFTSTriggerRefresh || needsFTSDelete {
                 try core.transaction { core in
                     // drop indexes and columns
                     var schemaInDB = schemaInDB
+                    let originalColumnNames = Set(schemaInDB.columnNames)
                     for indexToDrop in currentIndexes.subtracting(targetIndexes) { try core.execute("DROP INDEX `\(name)+index+\(indexToDrop.name)`") }
                     for columnNameToDrop in schemaInDB.columnNames.subtracting(columnNames) { try core.execute("ALTER TABLE `\(name)` DROP COLUMN `\(columnNameToDrop)`") }
                     schemaInDB = try Table(isolatedCore: core, tableName: name, type: type)!
@@ -425,6 +427,15 @@ extension Blackbird {
                         }
 
                         try core.execute("ALTER TABLE `\(name)` ADD COLUMN \(columnToAdd.definition())")
+                    }
+
+                    // Existing rows got a value for each new column that nobody wrote: the default,
+                    // or NULL. Where the column existed before (an older build that didn't know it
+                    // dropped it), the real values are gone here, and a synced copy must be fetched
+                    // again rather than these written over it. Noted for whoever can tell.
+                    let addedColumnNames = Set(columnNames).subtracting(originalColumnNames)
+                    if !addedColumnNames.isEmpty, !createdTable, try !core.query("SELECT 1 FROM `\(name)` LIMIT 1").isEmpty {
+                        try AddedColumns.record(table: name, columns: addedColumnNames, in: core)
                     }
 
                     for indexToAdd in Set(indexes).subtracting(schemaInDB.indexes) { try core.execute(indexToAdd.definition(tableName: name)) }
@@ -481,6 +492,41 @@ extension Blackbird {
     }
 }
 
+
+extension Blackbird {
+    /// Columns that schema resolution added to tables that already had rows, whose values in
+    /// those rows are whatever the column's definition gave them rather than anything written.
+    /// Kept until taken, so a consumer that starts after the schemas resolve (Skybridge, which
+    /// fetches synced values again) still learns of them, even across a crash in between.
+    internal enum AddedColumns {
+        static let tableName = "Blackbird+AddedColumns"
+
+        static func record(table: String, columns: Set<String>, in core: isolated Database.Core) throws {
+            try core.execute("CREATE TABLE IF NOT EXISTS `\(tableName)` (tableName TEXT NOT NULL, columnName TEXT NOT NULL, PRIMARY KEY (tableName, columnName)) WITHOUT ROWID")
+            for column in columns.sorted() {
+                try core.query("INSERT OR IGNORE INTO `\(tableName)` (tableName, columnName) VALUES (?, ?)", table, column)
+            }
+        }
+
+        /// The added columns noted so far, by table.
+        static func all(in database: Database) async throws -> [String: Set<String>] {
+            guard try await !database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", tableName).isEmpty else { return [:] }
+            var added: [String: Set<String>] = [:]
+            for row in try await database.query("SELECT tableName, columnName FROM `\(tableName)`") {
+                guard let table = row["tableName"]?.stringValue, let column = row["columnName"]?.stringValue else { continue }
+                added[table, default: []].insert(column)
+            }
+            return added
+        }
+
+        /// Forgets a table's added columns, once they've been dealt with.
+        static func forget(table: String, columns: Set<String>, in database: Database) async throws {
+            for column in columns {
+                try await database.query("DELETE FROM `\(tableName)` WHERE tableName = ? AND columnName = ?", table, column)
+            }
+        }
+    }
+}
 
 internal extension String {
     func removingLeadingUnderscore() -> String {
